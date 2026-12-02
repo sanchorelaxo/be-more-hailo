@@ -164,8 +164,71 @@ makes a missing/half-copied pack FAIL instead of skip — run that on the Pi aft
 every sync. `HERMES_SKILLS_DIR` is read per delegation, so no service restart is
 needed for skill-pack changes (only for `core/llm.py` edits).
 
+## Face ID ("do you recognise me" / "enroll this face as <name>")
+
+`core/face_id.py` drives the onboard Hailo face app (`~/face-recog-web`, SCRFD +
+ArcFace + LanceDB at `face_db/persons.db`, table `persons`) through
+`scripts/bmo_face.py`; `core/llm.py::_face_action` answers those phrasings in
+Python, before the LLM. Reference: [references/face-id-pipeline.md](mdc:references/face-id-pipeline.md).
+
+Invariants learned the hard way:
+
+- **The helper must be allowed to run while `bmo-voice` is active.** A spoken
+  enrollment is started BY that service, so `bmo_face.py`'s preflight rejected
+  its own caller (`reason: agent_running`) and BMO said "my face scanner didn't
+  start". `FaceID` frees the NPU + camera first and sets
+  `BMO_FACE_AGENT_HANDOFF=1`; the guard is skipped only then. A human at a shell
+  still gets the refusal — check with `who` while the service runs.
+- **Re-enrolling an existing name needs `--replace`** (FaceID asks for it by
+  default). Without it the helper returns `already_enrolled`, so a
+  profile-posed record (Robert: live-vs-stored cosine **0.45**) could never be
+  repaired from voice. Recognition needs a roughly frontal pose at the current
+  0.7 threshold.
+- **One face, one name.** `enroll` compares the new samples with every stored
+  record at `SAME_FACE_SIM = 0.7` (the app's own threshold); with `--replace`
+  (always sent by `FaceID`) those twin records are deleted and the result carries
+  `merged`, otherwise they only come back as `looks_like`. Without this, one face
+  stored twice produced "you're Johnny Montana" (0.96) instead of the label that
+  matched at 0.95 — the highest score wins, so stale names win too.
+- **Recognition is gated on the word "recognize"/"recognise" — nothing else.**
+  `match_face_intent` returns `("recognize", None)` only when the utterance
+  contains it, so "Recognize me." works while "who am i", "do you know me",
+  "who is that" and "what's my name" stay on the LLM route. This is a deliberate
+  owner rule: when "Recognize me." missed the old pattern list, the 1.7B model
+  answered "You're Johnny Knuckles." — a label that had been deleted from the DB.
+  Never widen the trigger back to identity phrasings; widen the word instead
+  ("recognise", any position, e.g. "can you recognise whoever is standing here").
+- **A question is not an instruction.** `_QUESTION_OPENER` ("do you…", "can
+  you…") short-circuits before the enroll patterns, else "do you remember my
+  face?" starts an enrollment.
+- **Triage a wrong name in the journal before touching the DB.** `[FACE] Result`
+  means the scan ran (look at the samples); `No pre-LLM action matched for: '<text>'`
+  means the model invented the name and the bug is the intent gate. Re-run the
+  gate on the robot with `scripts/face_trigger_probe.py` (three turns, app venv,
+  services stopped). Details in [references/face-id-pipeline.md](mdc:references/face-id-pipeline.md).
+- **`FaceID.busy` is the camera lease.** Set inside `_borrow()`; the presence
+  loop in `agent_hailo.py` stands down while it is set or it re-opens
+  `/dev/video0` mid-run and starves the helper (`camera_busy`).
+- Verify with the CLI's OWN capture, not the web app's port-5000 stream: an
+  earlier "Robert recognised" came from the web stream and hid a broken CLI
+  path. `face.enroll(name)` then `face.recognize()` on the Pi must return
+  `known: true` before claiming the path works.
+
 ## Other known invariants
 
+- **Never let a factual question about the physical world fall through to the 1.7B model.**
+  It does not say "I can't see" — it produces a confident answer from the chat
+  history (it once named a face label that had been deleted from the DB, and
+  "who am i" came back as a guess about the user's role). Either route the
+  question to the tool that measures it, or answer that BMO cannot tell.
 - NPU is single-tenant: unload the active model before loading another (driver mechanics in `hailo10h-pi5-setup`).
 - hailo-ollama (the NPU LLM backend) errors on non-ASCII input; `_sanitize_messages` in `core/llm.py` strips it before the call.
 - LLM backend is qwen3:1.7b at `http://127.0.0.1:8000/api/chat` (port 8000, NOT the usual 11434).
+
+## References
+
+- [references/face-id-pipeline.md](mdc:references/face-id-pipeline.md) — the Face ID (`core/face_id.py` / `bmo_face.py`) pipeline: SCRFD+ArcFace+LanceDB, enroll/recognize/merge semantics, trigger words, pitfalls.
+- [references/hermes-delegation.md](mdc:references/hermes-delegation.md) — the "use hermes" delegation feature: CLI flags, config, failure paths, testing pitfalls.
+- [references/fixes-2026-08.md](mdc:references/fixes-2026-08.md) — full root-cause list of the Aug 2026 debugging session (audio devices, TTS pipeline, ear wedge, NPU handoff, weather search) with code snippets.
+- [references/hailo-service-conflict.md](mdc:references/hailo-service-conflict.md) — "Could not connect to my brain" caused by two enabled hailo-ollama systemd units fighting over port 8000; diagnosis + `disable --now hailo-ollama.service` fix.
+- [references/kv-cache-history-overflow.md](mdc:references/kv-cache-history-overflow.md) — "Could not connect to my brain" from Hailo-10H KV-cache overflow on verbose history (fresh-Brain-pass / loaded-history-fail diagnostic, MAX_HISTORY_CHARS fix, `hermes -z` prevention).
